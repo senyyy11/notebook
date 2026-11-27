@@ -1,3 +1,4 @@
 {
-  "accentColor": "#a15cf5"
+  "accentColor": "#a15cf5",
+  "showRibbon": true
 }
