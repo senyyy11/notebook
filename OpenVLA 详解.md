@@ -1,15 +1,15 @@
 ---
 type: learning
 created: 2026-12-08
-updated: 2026-12-08
+updated: '2026-12-09'
 aliases:
-  - OpenVLA
-  - VLA 基础与 OpenVLA
+- OpenVLA
+- VLA 基础与 OpenVLA
 tags:
-  - 具身智能
-  - VLA
-  - OpenVLA
-  - 模仿学习
+- 具身智能
+- VLA
+- OpenVLA
+- 模仿学习
 ---
 
 # OpenVLA 详解
@@ -147,6 +147,85 @@ OpenVLA 将 Llama-2 词表中最不常用的最后 256 个词元（Token ID `317
 ### 论文核心事实摘要（原文证据）
 
 根据 OpenVLA 原论文（arXiv:2406.09246），该模型以 7B 参数量在通用机器人操作基准上超越了 55B 参数的闭源 RT-2-X 模型，且支持通过 LoRA 在消费级 GPU 上进行参数高效微调；在桌面级单卡上单步推理控制频率约为 6 Hz 左右。
+
+### PyTorch 风格教学伪代码
+
+以下为用于梳理双视觉编码器拼接投影、256 分桶离散化/反归一化、自回归交叉熵训练及单步闭环推理流程的**教学简化伪代码**（非官方完整源码）：
+
+```python
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class ActionTokenizer:
+    """将 7 维连续末端增量动作与 LLM 词表末 256 个 Token 互相映射"""
+    def __init__(self, q01, q99, vocab_size=32000, n_bins=256):
+        # q01, q99: 形状 [7]，训练集各维度的 1% 与 99% 分位数
+        self.v_min = q01
+        self.v_max = q99
+        self.n_bins = n_bins
+        self.delta = (q99 - q01) / n_bins
+        # 征用词表最后 256 个低频 Token (如 Llama-2 的 31744 ~ 31999)
+        self.token_offset = vocab_size - n_bins
+
+    def encode(self, action):  # action: [B, 7] 连续浮点数
+        bin_ids = torch.floor((action - self.v_min) / self.delta).long()
+        bin_ids = torch.clamp(bin_ids, 0, self.n_bins - 1)
+        return bin_ids + self.token_offset  # [B, 7] Token ID
+
+    def decode(self, token_ids):  # token_ids: [B, 7] 模型输出的动作 Token ID
+        bin_ids = torch.clamp(token_ids - self.token_offset, 0, self.n_bins - 1)
+        # 取每个桶的正中心值，使最坏量化误差不超过 0.5 * delta
+        return self.v_min + (bin_ids.float() + 0.5) * self.delta
+
+class SimpleOpenVLA(nn.Module):
+    def __init__(self, siglip, dinov2, llm, action_tokenizer):
+        super().__init__()
+        self.siglip = siglip      # 输出 [B, 256, 1152]
+        self.dinov2 = dinov2      # 输出 [B, 256, 1024]
+        self.llm = llm            # 如 Llama-2 7B (hidden_size=4096)
+        self.action_tokenizer = action_tokenizer
+        # 两层 MLP 投影层：将拼接后的 2176 维视觉特征对齐到 4096 维语言空间
+        self.projector = nn.Sequential(
+            nn.Linear(1152 + 1024, 4096),
+            nn.GELU(),
+            nn.Linear(4096, 4096),
+        )
+
+    def encode_image(self, img):  # img: [B, 3, 224, 224]
+        f_sem = self.siglip(img)                  # [B, 256, 1152]
+        f_geo = self.dinov2(img)                  # [B, 256, 1024]
+        f_cat = torch.cat([f_sem, f_geo], dim=-1) # [B, 256, 2176] 通道维拼接
+        return self.projector(f_cat)              # [B, 256, 4096]
+
+    def training_loss(self, img, prompt_ids, gt_action):
+        """离线行为克隆训练：仅在最后 7 个动作 Token 位置计算交叉熵损失"""
+        vis_emb = self.encode_image(img)                 # [B, 256, 4096]
+        txt_emb = self.llm.embed_tokens(prompt_ids)      # [B, L, 4096]
+        act_ids = self.action_tokenizer.encode(gt_action)# [B, 7]
+        act_emb = self.llm.embed_tokens(act_ids)         # [B, 7, 4096]
+
+        # 拼接序列 [视觉词元, 指令文本词元, 目标动作词元] 送入自回归骨干
+        inputs_embeds = torch.cat([vis_emb, txt_emb, act_emb], dim=1)
+        logits = self.llm(inputs_embeds=inputs_embeds)   # [B, 256+L+7, vocab_size]
+
+        # Next-Token Prediction 对齐：用前一位预测后一位，仅取最后 7 个动作位算 Loss
+        action_logits = logits[:, -8:-1, :]              # [B, 7, vocab_size]
+        return F.cross_entropy(
+            action_logits.reshape(-1, action_logits.size(-1)),
+            act_ids.reshape(-1),
+        )
+
+    @torch.no_grad()
+    def predict_action(self, img, prompt_ids):
+        """真机单步闭环推理：自回归生成 7 个动作 Token 并反归一化"""
+        vis_emb = self.encode_image(img)
+        txt_emb = self.llm.embed_tokens(prompt_ids)
+        prefix_embeds = torch.cat([vis_emb, txt_emb], dim=1)
+        # 连续自回归解码 7 个动作 Token（实际实现中会限制候选为最后 256 个动作词元）
+        pred_act_ids = self.llm.generate(inputs_embeds=prefix_embeds, max_new_tokens=7)
+        return self.action_tokenizer.decode(pred_act_ids)  # [B, 7] 连续动作
+```
 
 ## 局限与待确认问题
 
